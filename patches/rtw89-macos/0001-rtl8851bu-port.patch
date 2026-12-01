@@ -1,0 +1,120 @@
+diff --git a/kext/build.sh b/kext/build.sh
+index ee7aacd..920d11e 100755
+--- a/kext/build.sh
++++ b/kext/build.sh
+@@ -7,7 +7,7 @@ K=$SDK/System/Library/Frameworks/Kernel.framework/Headers
+ mkdir -p RTW89Hold.kext/Contents/MacOS
+ xcrun clang++ -arch x86_64 -mmacosx-version-min=11.0 -std=c++17 -mkernel -fapple-kext -fno-builtin -fno-exceptions -fno-rtti -fno-stack-protector -nostdlib \
+   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -DKMOD_NAME=RTW89Hold \
+-  -isysroot "$SDK" -I"$K" -I"$K/libkern/c++" -c src/RTW89Hold.cpp -o /tmp/RTW89Hold.o
++  -isysroot "$SDK" -I"$K" -I"$K/libkern/c++" -c src/RTW89Hold.cpp -o build-RTW89Hold.o
+ xcrun clang++ -arch x86_64 -mmacosx-version-min=11.0 -nostdlib -Xlinker -kext -Xlinker -no_data_const -isysroot "$SDK" \
+-  /tmp/RTW89Hold.o -L"$SDK/usr/lib" -lkmod -lkmodc++ -o RTW89Hold.kext/Contents/MacOS/RTW89Hold
++  build-RTW89Hold.o -L"$SDK/usr/lib" -lkmod -lkmodc++ -o RTW89Hold.kext/Contents/MacOS/RTW89Hold
+ codesign -s - --force RTW89Hold.kext 2>/dev/null || true
+diff --git a/port/Makefile b/port/Makefile
+index aa7ce4b..647d1fe 100644
+--- a/port/Makefile
++++ b/port/Makefile
+@@ -1,7 +1,7 @@
+ # Build rtw89 (upstream, unmodified) against the macOS compat layer.
+ SRC := ../rtw89/src
+ CFLAGS := -MMD -MP -O2 -g -w -DCONFIG_RTW89_DEBUGMSG -fno-strict-aliasing -fms-extensions -DKBUILD_MODNAME='"rtw89"' -Icompat -Icompat/uapi -I$(SRC) -Ihost
+-RTW := core fw mac phy chan efuse cam ps sar regd ser util rtw8852b rtw8852b_common rtw8852b_rfk rtw8852b_rfk_table rtw8852b_table rtw8852bu usb coex mac80211
++RTW := core fw mac phy chan efuse cam ps sar regd ser util rtw8851b rtw8851b_rfk rtw8851b_rfk_table rtw8851b_table rtw8851bu usb coex mac80211
+ HOST := ksupport debug_macos mm_core mlme datapath supplicant sae acpi_stub daemon airport_bridge main
+ SYSHOST := usb_shim crypto net net6 ecp256
+ OBJ := $(addprefix build/rtw_,$(addsuffix .o,$(RTW))) $(addprefix build/host_,$(addsuffix .o,$(HOST))) $(addprefix build/sys_,$(addsuffix .o,$(SYSHOST)))
+diff --git a/port/host/mlme.c b/port/host/mlme.c
+index abbdd7c..e71fe81 100644
+--- a/port/host/mlme.c
++++ b/port/host/mlme.c
+@@ -613,7 +613,7 @@ static void setup_chanctx(struct ieee80211_channel *chan, u32 width, u32 center)
+ 	bc->chanctx_conf = ctx;
+ 	wiphy_lock(hw->wiphy);
+ 	int r = m->ops->add_chanctx(hw, ctx);
+-	if (!r) r = m->ops->assign_vif_chanctx(hw, m->vif, bc, ctx);
++	if (!r && m->ops->assign_vif_chanctx) r = m->ops->assign_vif_chanctx(hw, m->vif, bc, ctx);
+ 	wiphy_unlock(hw->wiphy);
+ 	if (r) fprintf(stderr, "[mlme] chanctx setup returned %d\n", r);
+ 	m->chanctx = ctx;
+@@ -624,7 +624,7 @@ static void teardown_chanctx(void)
+ 	struct mm *m = g_mm;
+ 	if (!m->chanctx) return;
+ 	wiphy_lock(m->hw.wiphy);
+-	m->ops->unassign_vif_chanctx(&m->hw, m->vif, &m->vif->bss_conf, m->chanctx);
++	if (m->ops->unassign_vif_chanctx) m->ops->unassign_vif_chanctx(&m->hw, m->vif, &m->vif->bss_conf, m->chanctx);
+ 	m->ops->remove_chanctx(&m->hw, m->chanctx);
+ 	wiphy_unlock(m->hw.wiphy);
+ 	m->vif->bss_conf.chanctx_conf = NULL;
+diff --git a/port/host/supplicant.c b/port/host/supplicant.c
+index a8294d2..252afd5 100644
+--- a/port/host/supplicant.c
++++ b/port/host/supplicant.c
+@@ -156,8 +156,11 @@ void supplicant_rx_eapol(const u8 *sa, const u8 *frame, size_t len)
+ 	if ((key_info & KI_ACK) && (key_info & KI_PAIRWISE) && !(key_info & KI_MIC)) {
+ 		/* message 1 */
+ 		fprintf(stderr, "[wpa] 4-way: message 1\n");
++		/* a repeated message 1 (same ANonce) must keep our SNonce, or the AP sees a MIC mismatch */
++		bool repeated = S.have_ptk && !memcmp(S.anonce, k + 13, 32);
+ 		memcpy(S.anonce, k + 13, 32);
+-		wpa_random(S.snonce, 32);
++		if (!repeated)
++			wpa_random(S.snonce, 32);
+ 		derive_ptk(bssid, spa);
+ 		S.have_ptk = true;
+ 		S.replay = replay; S.have_replay = true;
+diff --git a/port/host/usb_shim.c b/port/host/usb_shim.c
+index b4cfc21..4cb6873 100644
+--- a/port/host/usb_shim.c
++++ b/port/host/usb_shim.c
+@@ -231,7 +231,8 @@ int usb_control_msg(struct usb_device *dev, unsigned int pipe, u8 request, u8 re
+ {
+ 	IOUSBDevRequestTO rq = { .bmRequestType = requesttype, .bRequest = request, .wValue = value, .wIndex = index,
+ 				 .wLength = size, .pData = data, .noDataTimeout = timeout, .completionTimeout = timeout };
+-	IOReturn r = (*g_dev)->DeviceRequestTO(g_dev, &rq);
++	if (!g_if) return -ENODEV;
++	IOReturn r = (*g_if)->ControlRequestTO(g_if, 0, &rq);
+ 	if (r) return map_status(r) ? map_status(r) : -EIO;
+ 	return (int)rq.wLenDone;
+ }
+@@ -256,9 +257,7 @@ static int open_device(u16 vid, u16 pid)
+ 		UInt16 v, p;
+ 		(*di)->GetDeviceVendor(di, &v); (*di)->GetDeviceProduct(di, &p);
+ 		if (v != vid || p != pid) { (*di)->Release(di); continue; }
+-		IOReturn r = (*di)->USBDeviceOpenSeize(di);
+-		if (r) { fprintf(stderr, "usb: device open failed 0x%x\n", r); return -1; }
+-		g_dev = di;
++		g_dev = di;	/* not opened: the Bluetooth interfaces of a combo adapter belong to bluetoothd */
+ 		return 0;
+ 	}
+ 	return -1;
+@@ -273,8 +272,8 @@ int kc_usb_find_and_probe(const struct usb_driver *drv)
+ 	fprintf(stderr, "usb: no supported adapter found (is it in Wi-Fi mode? run modeswitch3)\n");
+ 	return -ENODEV;
+ found:;
+-	/* interface 0 */
+-	IOUSBFindInterfaceRequest rq = { kIOUSBFindInterfaceDontCare, kIOUSBFindInterfaceDontCare, kIOUSBFindInterfaceDontCare, kIOUSBFindInterfaceDontCare };
++	/* the vendor-specific (Wi-Fi) interface */
++	IOUSBFindInterfaceRequest rq = { 0xff, 0xff, 0xff, kIOUSBFindInterfaceDontCare };
+ 	io_iterator_t it; (*g_dev)->CreateInterfaceIterator(g_dev, &rq, &it);
+ 	io_service_t s = IOIteratorNext(it);
+ 	if (!s) { fprintf(stderr, "usb: no interface\n"); return -ENODEV; }
+@@ -285,6 +284,8 @@ found:;
+ 	IOReturn r = (*g_if)->USBInterfaceOpenSeize(g_if);
+ 	if (r) { fprintf(stderr, "usb: interface open failed 0x%x\n", r); return -EBUSY; }
+ 	UInt8 n; (*g_if)->GetNumEndpoints(g_if, &n);
++	UInt8 ifnum = 0; (*g_if)->GetInterfaceNumber(g_if, &ifnum);
++	g_alt.desc.bInterfaceNumber = ifnum;
+ 	for (UInt8 i = 1; i <= n && i <= 16; i++) {
+ 		UInt8 dir, num, tt, in; UInt16 mps;
+ 		(*g_if)->GetPipeProperties(g_if, i, &dir, &num, &tt, &mps, &in);
+@@ -326,7 +327,7 @@ void kc_usb_close(void)
+ {
+ 	if (g_rl_running) { g_rl_stop = 1; pthread_join(g_rl_thr, NULL); g_rl_running = 0; g_rl_stop = 0; }
+ 	if (g_if) { (*g_if)->USBInterfaceClose(g_if); (*g_if)->Release(g_if); g_if = NULL; }
+-	if (g_dev) { (*g_dev)->USBDeviceClose(g_dev); (*g_dev)->Release(g_dev); g_dev = NULL; }
++	if (g_dev) { (*g_dev)->Release(g_dev); g_dev = NULL; }
+ 	memset(pipe_of_in, 0, sizeof pipe_of_in);
+ 	memset(pipe_of_out, 0, sizeof pipe_of_out);
+ }

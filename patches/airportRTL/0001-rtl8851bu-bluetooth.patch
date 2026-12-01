@@ -1,0 +1,94 @@
+diff -ruN ar-a/src/bluetooth/BtProtocol.hpp ar-b/src/bluetooth/BtProtocol.hpp
+--- a/src/bluetooth/BtProtocol.hpp	2026-12-01 22:38:43
++++ b/src/bluetooth/BtProtocol.hpp	2026-12-01 22:38:44
+@@ -19,10 +19,10 @@
+ };
+ 
+ inline constexpr FirmwareProfile firmwareProfiles[] = {
+-    // The running revision pair is from the ECO 2 patch in the pinned
+-    // image and matches the HCI version reported on USB 13d3:3571.
+-    {0x005d, 0x8852, 0x000b, 0xfd78, 0x127c, 0x0b, 20, true,
+-     "rtl8852bu_fw.bin", "rtl8852bu"},
++    // RTL8851BU: Linux v7.3 btrtl.c IC_INFO(8851B, 0xb, 0xc), project id 36.
++    // The version reported after the patch is not known yet (0 = never matches).
++    {0x005d, 0x8851, 0x000b, 0, 0, 0x0c, 36, true,
++     "rtl8851bu_fw.bin", "rtl8851bu"},
+ };
+ 
+ // Several 8852 variants report the same LMP subversion. Firmware selection
+diff -ruN ar-a/src/bluetooth/BtRtl.cpp ar-b/src/bluetooth/BtRtl.cpp
+--- a/src/bluetooth/BtRtl.cpp	2026-12-01 22:38:43
++++ b/src/bluetooth/BtRtl.cpp	2026-12-01 22:38:43
+@@ -304,7 +304,7 @@
+     }
+     HciRpReadLocalVersion ver;
+     if (!readLocalVersion(&ver) || ver.manufacturer != 0x005d ||
+-        (ver.hci_rev == 0x000b && ver.lmp_subver == 0x8852)) {
++        (ver.hci_rev == 0x000b && ver.lmp_subver == 0x8851)) {
+         XYLog("firmware version did not change after upload\n");
+         return false;
+     }
+diff -ruN ar-a/src/bluetooth/FwData.h ar-b/src/bluetooth/FwData.h
+--- a/src/bluetooth/FwData.h	2026-12-01 22:38:44
++++ b/src/bluetooth/FwData.h	2026-12-01 22:38:44
+@@ -7,6 +7,6 @@
+ extern const unsigned char rtw89_bt_firmware[];
+ extern const unsigned int rtw89_bt_firmware_size;
+ static inline OSData *getFWDescByName(const char *name) {
+-    return name && !strcmp(name, "rtl8852bu_fw.bin") ?
++    return name && !strcmp(name, "rtl8851bu_fw.bin") ?
+         OSData::withBytes(rtw89_bt_firmware, rtw89_bt_firmware_size) : nullptr;
+ }
+diff -ruN ar-a/src/bluetooth/RTW89BluetoothFirmware.cpp ar-b/src/bluetooth/RTW89BluetoothFirmware.cpp
+--- a/src/bluetooth/RTW89BluetoothFirmware.cpp	2026-12-01 22:38:43
++++ b/src/bluetooth/RTW89BluetoothFirmware.cpp	2026-12-01 22:38:43
+@@ -68,7 +68,7 @@
+         // matching must not race the last USB close/proof publication.
+         setProperty("FirmwareLoaded", true);
+         device->setProperty("FirmwareLoaded", true);
+-        device->setName("Bluetooth USB Host Controller");
++        // No rename: bluetoothd treats that name as an internal controller and restart-loops.
+     }
+     setProperty("RTW89BTStatus", ok ? "firmware-loaded-transport-released" : "setup-failed");
+     device->setProperty("RTW89BTStatus", ok ? "firmware-loaded-transport-released" : "setup-failed");
+diff -ruN ar-a/src/bluetooth/kmod_info.c ar-b/src/bluetooth/kmod_info.c
+--- a/src/bluetooth/kmod_info.c	2026-12-01 22:38:44
++++ b/src/bluetooth/kmod_info.c	2026-12-01 22:38:44
+@@ -2,7 +2,7 @@
+ #include <mach/mach_types.h>
+ extern kern_return_t _start(kmod_info_t *, void *);
+ extern kern_return_t _stop(kmod_info_t *, void *);
+-KMOD_EXPLICIT_DECL(io.github.HungLe17.RTW89BluetoothFirmware, "0.1.1", _start, _stop)
++KMOD_EXPLICIT_DECL(local.rtl8851bu.BluetoothFirmware, "0.1.1", _start, _stop)
+ __private_extern__ kmod_start_func_t *_realmain = 0;
+ __private_extern__ kmod_stop_func_t *_antimain = 0;
+ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
+diff -ruN ar-a/tools/embed_bt_firmware.py ar-b/tools/embed_bt_firmware.py
+--- a/tools/embed_bt_firmware.py	2026-12-01 22:38:44
++++ b/tools/embed_bt_firmware.py	2026-12-01 22:38:44
+@@ -1,21 +1,21 @@
+ #!/usr/bin/env python3
+-"""Verify the pinned RTL8852B USB firmware and emit a kernel C++ array."""
++"""Verify the pinned RTL8851B USB firmware and emit a kernel C++ array."""
+ import hashlib
+ from pathlib import Path
+ import sys
+ 
+-SHA256 = "c2b0d34a4ff8a8ea136993f0dc4ba657522d84231b4094c2a53cda39afc91c57"
++SHA256 = "7fcf88c00b2548a5ff157102a35722db5e4be655dab1ce8d9bddb6df85f88f24"
+ 
+ def main():
+     source, target = map(Path, sys.argv[1:])
+     data = source.read_bytes()
+     if hashlib.sha256(data).hexdigest() != SHA256:
+-        raise SystemExit("RTL8852B Bluetooth firmware SHA-256 mismatch; refusing to embed")
++        raise SystemExit("RTL8851B Bluetooth firmware SHA-256 mismatch; refusing to embed")
+     if data[:8] != b"RTBTCore":
+         raise SystemExit("Unexpected Bluetooth firmware format")
+     target.parent.mkdir(parents=True, exist_ok=True)
+     rows = [", ".join(f"0x{byte:02x}" for byte in data[n:n + 16]) for n in range(0, len(data), 16)]
+-    target.write_text("// Generated from verified rtl8852bu_fw.bin; do not edit.\n"
++    target.write_text("// Generated from verified rtl8851bu_fw.bin; do not edit.\n"
+                       "extern const unsigned char rtw89_bt_firmware[] = {\n" +
+                       ",\n".join(rows) + "\n};\n" +
+                       f"extern const unsigned int rtw89_bt_firmware_size = {len(data)};\n", encoding="utf-8")
